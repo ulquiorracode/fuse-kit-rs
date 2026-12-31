@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 use align_kit::CacheLineBuf;
 
 use crate::container::{
-    BinaryFuse8, BinaryFuse16, FUSE_HEADER_SIZE, FUSE_MAGIC, FUSE_VERSION, FuseKind, StaticFuseU8,
-    StaticFuseU16,
+    BinaryFuse8, BinaryFuse16, FUSE_HEADER_SIZE, FUSE_MAGIC, FUSE_VERSION, FuseKind, ParsedHeader,
+    StaticFuseU8, StaticFuseU16,
 };
 use crate::error::FuseError;
 use crate::hash::{fingerprint8, fingerprint16, fnv1a_64, fuse3_hashes, mix64};
@@ -169,9 +169,21 @@ fn serialize_container(
     buf
 }
 
+fn header_from_plan(plan: &PeeledPlan, key_count: usize) -> ParsedHeader {
+    ParsedHeader {
+        segment_length: plan.segment_length,
+        segment_length_mask: plan.segment_length - 1,
+        segment_count: plan.segment_count,
+        array_len: plan.array_len,
+        seed: plan.seed,
+        key_count: key_count as u64,
+    }
+}
+
 /// Owned, 64-byte cache-line aligned 8-bit Binary Fuse membership filter.
 #[derive(Debug, Clone)]
 pub struct BinaryFuse8Buf {
+    hdr: ParsedHeader,
     bytes: CacheLineBuf,
 }
 
@@ -189,14 +201,15 @@ impl BinaryFuse8Buf {
             table[slot] = f ^ table[h0] ^ table[h1] ^ table[h2];
         }
 
+        let hdr = header_from_plan(&plan, keys.len());
         let bytes = serialize_container(FuseKind::BinaryFuse8, &plan, keys.len(), &table);
-        Ok(Self { bytes })
+        Ok(Self { hdr, bytes })
     }
 
-    /// Returns a zero-copy view over this filter.
-    #[inline]
+    /// Returns a zero-copy view over this filter in `O(1)` (no re-hashing).
+    #[inline(always)]
     pub fn view(&self) -> BinaryFuse8<'_> {
-        BinaryFuse8::from_bytes(&self.bytes).expect("self-built container is always valid")
+        BinaryFuse8::from_validated_parts(self.hdr, &self.bytes.as_slice()[FUSE_HEADER_SIZE..])
     }
 
     /// Returns the raw serialized 64-byte aligned container bytes.
@@ -209,6 +222,7 @@ impl BinaryFuse8Buf {
 /// Owned, 64-byte cache-line aligned 16-bit Binary Fuse membership filter.
 #[derive(Debug, Clone)]
 pub struct BinaryFuse16Buf {
+    hdr: ParsedHeader,
     bytes: CacheLineBuf,
 }
 
@@ -230,14 +244,15 @@ impl BinaryFuse16Buf {
         for v in table {
             payload.extend_from_slice(&v.to_le_bytes());
         }
+        let hdr = header_from_plan(&plan, keys.len());
         let bytes = serialize_container(FuseKind::BinaryFuse16, &plan, keys.len(), &payload);
-        Ok(Self { bytes })
+        Ok(Self { hdr, bytes })
     }
 
-    /// Returns a zero-copy view over this filter.
-    #[inline]
+    /// Returns a zero-copy view over this filter in `O(1)` (no re-hashing).
+    #[inline(always)]
     pub fn view(&self) -> BinaryFuse16<'_> {
-        BinaryFuse16::from_bytes(&self.bytes).expect("self-built container is always valid")
+        BinaryFuse16::from_validated_parts(self.hdr, &self.bytes.as_slice()[FUSE_HEADER_SIZE..])
     }
 
     /// Returns the raw serialized 64-byte aligned container bytes.
@@ -250,6 +265,7 @@ impl BinaryFuse16Buf {
 /// Owned, 64-byte cache-line aligned keyless static retrieval map (`u64 -> u8`).
 #[derive(Debug, Clone)]
 pub struct StaticFuseU8Buf {
+    hdr: ParsedHeader,
     bytes: CacheLineBuf,
 }
 
@@ -270,14 +286,15 @@ impl StaticFuseU8Buf {
             table[slot] = val ^ table[h0] ^ table[h1] ^ table[h2];
         }
 
+        let hdr = header_from_plan(&plan, entries.len());
         let bytes = serialize_container(FuseKind::StaticFuseU8, &plan, entries.len(), &table);
-        Ok(Self { bytes })
+        Ok(Self { hdr, bytes })
     }
 
-    /// Returns a zero-copy view over this static retrieval map.
-    #[inline]
+    /// Returns a zero-copy view over this static retrieval map in `O(1)` (no re-hashing).
+    #[inline(always)]
     pub fn view(&self) -> StaticFuseU8<'_> {
-        StaticFuseU8::from_bytes(&self.bytes).expect("self-built container is always valid")
+        StaticFuseU8::from_validated_parts(self.hdr, &self.bytes.as_slice()[FUSE_HEADER_SIZE..])
     }
 
     /// Returns the raw serialized 64-byte aligned container bytes.
@@ -290,6 +307,7 @@ impl StaticFuseU8Buf {
 /// Owned, 64-byte cache-line aligned keyless static retrieval map (`u64 -> u16`).
 #[derive(Debug, Clone)]
 pub struct StaticFuseU16Buf {
+    hdr: ParsedHeader,
     bytes: CacheLineBuf,
 }
 
@@ -314,14 +332,15 @@ impl StaticFuseU16Buf {
         for v in table {
             payload.extend_from_slice(&v.to_le_bytes());
         }
+        let hdr = header_from_plan(&plan, entries.len());
         let bytes = serialize_container(FuseKind::StaticFuseU16, &plan, entries.len(), &payload);
-        Ok(Self { bytes })
+        Ok(Self { hdr, bytes })
     }
 
-    /// Returns a zero-copy view over this static retrieval map.
-    #[inline]
+    /// Returns a zero-copy view over this static retrieval map in `O(1)` (no re-hashing).
+    #[inline(always)]
     pub fn view(&self) -> StaticFuseU16<'_> {
-        StaticFuseU16::from_bytes(&self.bytes).expect("self-built container is always valid")
+        StaticFuseU16::from_validated_parts(self.hdr, &self.bytes.as_slice()[FUSE_HEADER_SIZE..])
     }
 
     /// Returns the raw serialized 64-byte aligned container bytes.

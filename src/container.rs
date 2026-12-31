@@ -152,6 +152,11 @@ pub struct BinaryFuse8<'a> {
 }
 
 impl<'a> BinaryFuse8<'a> {
+    #[inline(always)]
+    pub(crate) const fn from_validated_parts(hdr: ParsedHeader, fingerprints: &'a [u8]) -> Self {
+        Self { hdr, fingerprints }
+    }
+
     /// Validates header, geometry, bounds, and checksum in `O(n)` once on mount.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, FuseError> {
         let (hdr, fingerprints) = parse_and_validate(bytes, FuseKind::BinaryFuse8, 1)?;
@@ -205,6 +210,11 @@ pub struct BinaryFuse16<'a> {
 }
 
 impl<'a> BinaryFuse16<'a> {
+    #[inline(always)]
+    pub(crate) const fn from_validated_parts(hdr: ParsedHeader, payload: &'a [u8]) -> Self {
+        Self { hdr, payload }
+    }
+
     /// Validates header, geometry, bounds, and checksum once on mount.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, FuseError> {
         let (hdr, payload) = parse_and_validate(bytes, FuseKind::BinaryFuse16, 2)?;
@@ -248,6 +258,11 @@ pub struct StaticFuseU8<'a> {
 }
 
 impl<'a> StaticFuseU8<'a> {
+    #[inline(always)]
+    pub(crate) const fn from_validated_parts(hdr: ParsedHeader, values: &'a [u8]) -> Self {
+        Self { hdr, values }
+    }
+
     /// Validates header, geometry, bounds, and checksum once on mount.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, FuseError> {
         let (hdr, values) = parse_and_validate(bytes, FuseKind::StaticFuseU8, 1)?;
@@ -293,6 +308,11 @@ pub struct StaticFuseU16<'a> {
 }
 
 impl<'a> StaticFuseU16<'a> {
+    #[inline(always)]
+    pub(crate) const fn from_validated_parts(hdr: ParsedHeader, payload: &'a [u8]) -> Self {
+        Self { hdr, payload }
+    }
+
     /// Validates header, geometry, bounds, and checksum once on mount.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, FuseError> {
         let (hdr, payload) = parse_and_validate(bytes, FuseKind::StaticFuseU16, 2)?;
