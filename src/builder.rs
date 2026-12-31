@@ -1,0 +1,332 @@
+//! Offline 3-wise Binary Fuse $GF(2)$ peeling solver and 64-byte aligned container builders.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use align_kit::CacheLineBuf;
+
+use crate::container::{
+    BinaryFuse8, BinaryFuse16, FUSE_HEADER_SIZE, FUSE_MAGIC, FUSE_VERSION, FuseKind, StaticFuseU8,
+    StaticFuseU16,
+};
+use crate::error::FuseError;
+use crate::hash::{fingerprint8, fingerprint16, fnv1a_64, fuse3_hashes, mix64};
+
+const MAX_SEED_ATTEMPTS: u32 = 128;
+
+fn choose_geometry(n: usize) -> (u32, u32, usize) {
+    if n == 0 {
+        return (4, 1, 12);
+    }
+    // Integer approximation of Graf & Lemire's segment_length = 2^floor(log_3.33(n) + 2.25)
+    let log2_n = (usize::BITS - 1 - n.leading_zeros()) as usize;
+    let exp = ((log2_n * 1000) / 1736 + 2).clamp(2, 18);
+    let segment_length = 1u32 << exp;
+
+    // Conservative overhead factor ensuring >99.9% first-seed peeling convergence across all N.
+    let target_cap = if n < 64 {
+        (n * 2).max(12)
+    } else if n < 1_024 {
+        (n * 145) / 100
+    } else if n < 16_384 {
+        (n * 128) / 100
+    } else if n < 262_144 {
+        (n * 118) / 100
+    } else {
+        (n * 114) / 100
+    };
+
+    let total_segments = target_cap.div_ceil(segment_length as usize).max(3);
+    let segment_count = (total_segments - 2) as u32;
+    let array_len = (segment_count as usize + 2) * (segment_length as usize);
+    (segment_length, segment_count, array_len)
+}
+
+struct PeeledPlan {
+    segment_length: u32,
+    segment_count: u32,
+    array_len: usize,
+    seed: u64,
+    /// Reverse peeling order: `(entry_index, unique_slot_index)`.
+    reverse_order: Vec<(usize, usize)>,
+    hashes: Vec<u64>,
+}
+
+fn solve_peeling(keys: &[u64], check_duplicates: bool) -> Result<PeeledPlan, FuseError> {
+    let n = keys.len();
+    if check_duplicates && n > 1 {
+        let mut sorted = keys.to_vec();
+        sorted.sort_unstable();
+        for w in sorted.windows(2) {
+            if w[0] == w[1] {
+                return Err(FuseError::DuplicateKey(w[0]));
+            }
+        }
+    }
+
+    let (segment_length, segment_count, array_len) = choose_geometry(n);
+    if n == 0 {
+        return Ok(PeeledPlan {
+            segment_length,
+            segment_count,
+            array_len,
+            seed: 0x243F_6A88_85A3_08D3,
+            reverse_order: Vec::new(),
+            hashes: Vec::new(),
+        });
+    }
+
+    let mask = segment_length - 1;
+    let mut t2count = vec![0u32; array_len];
+    let mut t2xor = vec![0usize; array_len];
+    let mut alone = Vec::with_capacity(array_len);
+    let mut reverse_order = Vec::with_capacity(n);
+    let mut hashes = vec![0u64; n];
+
+    let mut seed: u64 = 0x243F_6A88_85A3_08D3;
+
+    for attempt in 0..MAX_SEED_ATTEMPTS {
+        if attempt > 0 {
+            seed = mix64(seed, 0x9E37_79B9_7F4A_7C15 ^ (attempt as u64));
+        }
+
+        t2count.fill(0);
+        t2xor.fill(0);
+        alone.clear();
+        reverse_order.clear();
+
+        for (idx, &k) in keys.iter().enumerate() {
+            let h = mix64(k, seed);
+            hashes[idx] = h;
+            let (h0, h1, h2) = fuse3_hashes(h, segment_length, mask, segment_count);
+            t2count[h0] += 1;
+            t2xor[h0] ^= idx;
+            t2count[h1] += 1;
+            t2xor[h1] ^= idx;
+            t2count[h2] += 1;
+            t2xor[h2] ^= idx;
+        }
+
+        for (slot, &cnt) in t2count.iter().enumerate() {
+            if cnt == 1 {
+                alone.push(slot);
+            }
+        }
+
+        while let Some(slot) = alone.pop() {
+            if t2count[slot] != 1 {
+                continue;
+            }
+            let idx = t2xor[slot];
+            reverse_order.push((idx, slot));
+            let h = hashes[idx];
+            let (h0, h1, h2) = fuse3_hashes(h, segment_length, mask, segment_count);
+            for s in [h0, h1, h2] {
+                t2count[s] -= 1;
+                t2xor[s] ^= idx;
+                if t2count[s] == 1 {
+                    alone.push(s);
+                }
+            }
+        }
+
+        if reverse_order.len() == n {
+            return Ok(PeeledPlan {
+                segment_length,
+                segment_count,
+                array_len,
+                seed,
+                reverse_order,
+                hashes,
+            });
+        }
+    }
+
+    Err(FuseError::BuildFailed {
+        attempts: MAX_SEED_ATTEMPTS,
+    })
+}
+
+fn serialize_container(
+    kind: FuseKind,
+    plan: &PeeledPlan,
+    key_count: usize,
+    payload: &[u8],
+) -> CacheLineBuf {
+    let checksum = fnv1a_64(payload);
+    let mut buf = CacheLineBuf::with_capacity(FUSE_HEADER_SIZE + payload.len());
+    buf.extend_from_slice(&FUSE_MAGIC);
+    buf.extend_from_slice(&FUSE_VERSION.to_le_bytes());
+    buf.extend_from_slice(&[kind as u8, 0, 0, 0]);
+    buf.extend_from_slice(&plan.segment_length.to_le_bytes());
+    buf.extend_from_slice(&plan.segment_count.to_le_bytes());
+    buf.extend_from_slice(&(plan.array_len as u32).to_le_bytes());
+    buf.extend_from_slice(&plan.seed.to_le_bytes());
+    buf.extend_from_slice(&(key_count as u64).to_le_bytes());
+    buf.extend_from_slice(&checksum.to_le_bytes());
+    buf.align_to(FUSE_HEADER_SIZE);
+    buf.extend_from_slice(payload);
+    buf
+}
+
+/// Owned, 64-byte cache-line aligned 8-bit Binary Fuse membership filter.
+#[derive(Debug, Clone)]
+pub struct BinaryFuse8Buf {
+    bytes: CacheLineBuf,
+}
+
+impl BinaryFuse8Buf {
+    /// Builds an 8-bit Binary Fuse filter from a slice of unique `u64` keys.
+    pub fn build(keys: &[u64]) -> Result<Self, FuseError> {
+        let plan = solve_peeling(keys, false)?;
+        let mask = plan.segment_length - 1;
+        let mut table = vec![0u8; plan.array_len];
+
+        for &(idx, slot) in plan.reverse_order.iter().rev() {
+            let h = plan.hashes[idx];
+            let (h0, h1, h2) = fuse3_hashes(h, plan.segment_length, mask, plan.segment_count);
+            let f = fingerprint8(h);
+            table[slot] = f ^ table[h0] ^ table[h1] ^ table[h2];
+        }
+
+        let bytes = serialize_container(FuseKind::BinaryFuse8, &plan, keys.len(), &table);
+        Ok(Self { bytes })
+    }
+
+    /// Returns a zero-copy view over this filter.
+    #[inline]
+    pub fn view(&self) -> BinaryFuse8<'_> {
+        BinaryFuse8::from_bytes(&self.bytes).expect("self-built container is always valid")
+    }
+
+    /// Returns the raw serialized 64-byte aligned container bytes.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+}
+
+/// Owned, 64-byte cache-line aligned 16-bit Binary Fuse membership filter.
+#[derive(Debug, Clone)]
+pub struct BinaryFuse16Buf {
+    bytes: CacheLineBuf,
+}
+
+impl BinaryFuse16Buf {
+    /// Builds a 16-bit Binary Fuse filter from a slice of unique `u64` keys.
+    pub fn build(keys: &[u64]) -> Result<Self, FuseError> {
+        let plan = solve_peeling(keys, false)?;
+        let mask = plan.segment_length - 1;
+        let mut table = vec![0u16; plan.array_len];
+
+        for &(idx, slot) in plan.reverse_order.iter().rev() {
+            let h = plan.hashes[idx];
+            let (h0, h1, h2) = fuse3_hashes(h, plan.segment_length, mask, plan.segment_count);
+            let f = fingerprint16(h);
+            table[slot] = f ^ table[h0] ^ table[h1] ^ table[h2];
+        }
+
+        let mut payload = Vec::with_capacity(table.len() * 2);
+        for v in table {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        let bytes = serialize_container(FuseKind::BinaryFuse16, &plan, keys.len(), &payload);
+        Ok(Self { bytes })
+    }
+
+    /// Returns a zero-copy view over this filter.
+    #[inline]
+    pub fn view(&self) -> BinaryFuse16<'_> {
+        BinaryFuse16::from_bytes(&self.bytes).expect("self-built container is always valid")
+    }
+
+    /// Returns the raw serialized 64-byte aligned container bytes.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+}
+
+/// Owned, 64-byte cache-line aligned keyless static retrieval map (`u64 -> u8`).
+#[derive(Debug, Clone)]
+pub struct StaticFuseU8Buf {
+    bytes: CacheLineBuf,
+}
+
+impl StaticFuseU8Buf {
+    /// Builds an exact keyless static retrieval map from `(key, value)` pairs.
+    ///
+    /// Rejects duplicate keys with [`FuseError::DuplicateKey`].
+    pub fn build(entries: &[(u64, u8)]) -> Result<Self, FuseError> {
+        let keys: Vec<u64> = entries.iter().map(|&(k, _)| k).collect();
+        let plan = solve_peeling(&keys, true)?;
+        let mask = plan.segment_length - 1;
+        let mut table = vec![0u8; plan.array_len];
+
+        for &(idx, slot) in plan.reverse_order.iter().rev() {
+            let h = plan.hashes[idx];
+            let (h0, h1, h2) = fuse3_hashes(h, plan.segment_length, mask, plan.segment_count);
+            let val = entries[idx].1;
+            table[slot] = val ^ table[h0] ^ table[h1] ^ table[h2];
+        }
+
+        let bytes = serialize_container(FuseKind::StaticFuseU8, &plan, entries.len(), &table);
+        Ok(Self { bytes })
+    }
+
+    /// Returns a zero-copy view over this static retrieval map.
+    #[inline]
+    pub fn view(&self) -> StaticFuseU8<'_> {
+        StaticFuseU8::from_bytes(&self.bytes).expect("self-built container is always valid")
+    }
+
+    /// Returns the raw serialized 64-byte aligned container bytes.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+}
+
+/// Owned, 64-byte cache-line aligned keyless static retrieval map (`u64 -> u16`).
+#[derive(Debug, Clone)]
+pub struct StaticFuseU16Buf {
+    bytes: CacheLineBuf,
+}
+
+impl StaticFuseU16Buf {
+    /// Builds an exact keyless static retrieval map from `(key, value)` pairs.
+    ///
+    /// Rejects duplicate keys with [`FuseError::DuplicateKey`].
+    pub fn build(entries: &[(u64, u16)]) -> Result<Self, FuseError> {
+        let keys: Vec<u64> = entries.iter().map(|&(k, _)| k).collect();
+        let plan = solve_peeling(&keys, true)?;
+        let mask = plan.segment_length - 1;
+        let mut table = vec![0u16; plan.array_len];
+
+        for &(idx, slot) in plan.reverse_order.iter().rev() {
+            let h = plan.hashes[idx];
+            let (h0, h1, h2) = fuse3_hashes(h, plan.segment_length, mask, plan.segment_count);
+            let val = entries[idx].1;
+            table[slot] = val ^ table[h0] ^ table[h1] ^ table[h2];
+        }
+
+        let mut payload = Vec::with_capacity(table.len() * 2);
+        for v in table {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        let bytes = serialize_container(FuseKind::StaticFuseU16, &plan, entries.len(), &payload);
+        Ok(Self { bytes })
+    }
+
+    /// Returns a zero-copy view over this static retrieval map.
+    #[inline]
+    pub fn view(&self) -> StaticFuseU16<'_> {
+        StaticFuseU16::from_bytes(&self.bytes).expect("self-built container is always valid")
+    }
+
+    /// Returns the raw serialized 64-byte aligned container bytes.
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+}
