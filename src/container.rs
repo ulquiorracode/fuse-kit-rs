@@ -152,6 +152,7 @@ pub struct BinaryFuse8<'a> {
 }
 
 impl<'a> BinaryFuse8<'a> {
+    #[cfg(feature = "alloc")]
     #[inline(always)]
     pub(crate) const fn from_validated_parts(hdr: ParsedHeader, fingerprints: &'a [u8]) -> Self {
         Self { hdr, fingerprints }
@@ -210,6 +211,7 @@ pub struct BinaryFuse16<'a> {
 }
 
 impl<'a> BinaryFuse16<'a> {
+    #[cfg(feature = "alloc")]
     #[inline(always)]
     pub(crate) const fn from_validated_parts(hdr: ParsedHeader, payload: &'a [u8]) -> Self {
         Self { hdr, payload }
@@ -258,6 +260,7 @@ pub struct StaticFuseU8<'a> {
 }
 
 impl<'a> StaticFuseU8<'a> {
+    #[cfg(feature = "alloc")]
     #[inline(always)]
     pub(crate) const fn from_validated_parts(hdr: ParsedHeader, values: &'a [u8]) -> Self {
         Self { hdr, values }
@@ -308,6 +311,7 @@ pub struct StaticFuseU16<'a> {
 }
 
 impl<'a> StaticFuseU16<'a> {
+    #[cfg(feature = "alloc")]
     #[inline(always)]
     pub(crate) const fn from_validated_parts(hdr: ParsedHeader, payload: &'a [u8]) -> Self {
         Self { hdr, payload }
