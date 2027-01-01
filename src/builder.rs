@@ -10,13 +10,13 @@ use crate::container::{
     StaticFuseU8, StaticFuseU16,
 };
 use crate::error::FuseError;
-use crate::hash::{fingerprint8, fingerprint16, fnv1a_64, fuse3_hashes, mix64};
+use crate::hash::{fingerprint8, fingerprint16, fnv1a_64_pair, fuse3_hashes, mix64};
 
 const MAX_SEED_ATTEMPTS: u32 = 128;
 
-fn choose_geometry(n: usize) -> (u32, u32, usize) {
+fn choose_geometry(n: usize) -> Result<(u32, u32, usize), FuseError> {
     if n == 0 {
-        return (4, 1, 12);
+        return Ok((4, 1, 12));
     }
     // Integer approximation of Graf & Lemire's segment_length = 2^floor(log_3.33(n) + 2.25)
     let log2_n = (usize::BITS - 1 - n.leading_zeros()) as usize;
@@ -25,21 +25,27 @@ fn choose_geometry(n: usize) -> (u32, u32, usize) {
 
     // Conservative overhead factor ensuring >99.9% first-seed peeling convergence across all N.
     let target_cap = if n < 64 {
-        (n * 2).max(12)
+        n.checked_mul(2)
+            .ok_or(FuseError::CorruptedGeometry)?
+            .max(12)
     } else if n < 1_024 {
-        (n * 145) / 100
+        n.checked_mul(145).ok_or(FuseError::CorruptedGeometry)? / 100
     } else if n < 16_384 {
-        (n * 128) / 100
+        n.checked_mul(128).ok_or(FuseError::CorruptedGeometry)? / 100
     } else if n < 262_144 {
-        (n * 118) / 100
+        n.checked_mul(118).ok_or(FuseError::CorruptedGeometry)? / 100
     } else {
-        (n * 114) / 100
+        n.checked_mul(114).ok_or(FuseError::CorruptedGeometry)? / 100
     };
 
     let total_segments = target_cap.div_ceil(segment_length as usize).max(3);
-    let segment_count = (total_segments - 2) as u32;
-    let array_len = (segment_count as usize + 2) * (segment_length as usize);
-    (segment_length, segment_count, array_len)
+    let segment_count =
+        u32::try_from(total_segments - 2).map_err(|_| FuseError::CorruptedGeometry)?;
+    let array_len = (segment_count as usize + 2)
+        .checked_mul(segment_length as usize)
+        .ok_or(FuseError::CorruptedGeometry)?;
+    let _ = u32::try_from(array_len).map_err(|_| FuseError::CorruptedGeometry)?;
+    Ok((segment_length, segment_count, array_len))
 }
 
 struct PeeledPlan {
@@ -64,7 +70,7 @@ fn solve_peeling(keys: &[u64], check_duplicates: bool) -> Result<PeeledPlan, Fus
         }
     }
 
-    let (segment_length, segment_count, array_len) = choose_geometry(n);
+    let (segment_length, segment_count, array_len) = choose_geometry(n)?;
     if n == 0 {
         return Ok(PeeledPlan {
             segment_length,
@@ -153,16 +159,19 @@ fn serialize_container(
     key_count: usize,
     payload: &[u8],
 ) -> CacheLineBuf {
-    let checksum = fnv1a_64(payload);
+    let mut header_prefix = [0u8; 40];
+    header_prefix[0..4].copy_from_slice(&FUSE_MAGIC);
+    header_prefix[4..8].copy_from_slice(&FUSE_VERSION.to_le_bytes());
+    header_prefix[8..12].copy_from_slice(&[kind as u8, 0, 0, 0]);
+    header_prefix[12..16].copy_from_slice(&plan.segment_length.to_le_bytes());
+    header_prefix[16..20].copy_from_slice(&plan.segment_count.to_le_bytes());
+    header_prefix[20..24].copy_from_slice(&(plan.array_len as u32).to_le_bytes());
+    header_prefix[24..32].copy_from_slice(&plan.seed.to_le_bytes());
+    header_prefix[32..40].copy_from_slice(&(key_count as u64).to_le_bytes());
+    let checksum = fnv1a_64_pair(&header_prefix, payload);
+
     let mut buf = CacheLineBuf::with_capacity(FUSE_HEADER_SIZE + payload.len());
-    buf.extend_from_slice(&FUSE_MAGIC);
-    buf.extend_from_slice(&FUSE_VERSION.to_le_bytes());
-    buf.extend_from_slice(&[kind as u8, 0, 0, 0]);
-    buf.extend_from_slice(&plan.segment_length.to_le_bytes());
-    buf.extend_from_slice(&plan.segment_count.to_le_bytes());
-    buf.extend_from_slice(&(plan.array_len as u32).to_le_bytes());
-    buf.extend_from_slice(&plan.seed.to_le_bytes());
-    buf.extend_from_slice(&(key_count as u64).to_le_bytes());
+    buf.extend_from_slice(&header_prefix);
     buf.extend_from_slice(&checksum.to_le_bytes());
     buf.align_to(FUSE_HEADER_SIZE);
     buf.extend_from_slice(payload);
@@ -188,9 +197,12 @@ pub struct BinaryFuse8Buf {
 }
 
 impl BinaryFuse8Buf {
-    /// Builds an 8-bit Binary Fuse filter from a slice of unique `u64` keys.
+    /// Builds an 8-bit Binary Fuse filter from a slice of `u64` keys (deduplicating automatically).
     pub fn build(keys: &[u64]) -> Result<Self, FuseError> {
-        let plan = solve_peeling(keys, false)?;
+        let mut unique = keys.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let plan = solve_peeling(&unique, false)?;
         let mask = plan.segment_length - 1;
         let mut table = vec![0u8; plan.array_len];
 
@@ -201,8 +213,8 @@ impl BinaryFuse8Buf {
             table[slot] = f ^ table[h0] ^ table[h1] ^ table[h2];
         }
 
-        let hdr = header_from_plan(&plan, keys.len());
-        let bytes = serialize_container(FuseKind::BinaryFuse8, &plan, keys.len(), &table);
+        let hdr = header_from_plan(&plan, unique.len());
+        let bytes = serialize_container(FuseKind::BinaryFuse8, &plan, unique.len(), &table);
         Ok(Self { hdr, bytes })
     }
 
@@ -227,9 +239,12 @@ pub struct BinaryFuse16Buf {
 }
 
 impl BinaryFuse16Buf {
-    /// Builds a 16-bit Binary Fuse filter from a slice of unique `u64` keys.
+    /// Builds a 16-bit Binary Fuse filter from a slice of `u64` keys (deduplicating automatically).
     pub fn build(keys: &[u64]) -> Result<Self, FuseError> {
-        let plan = solve_peeling(keys, false)?;
+        let mut unique = keys.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let plan = solve_peeling(&unique, false)?;
         let mask = plan.segment_length - 1;
         let mut table = vec![0u16; plan.array_len];
 
@@ -244,8 +259,8 @@ impl BinaryFuse16Buf {
         for v in table {
             payload.extend_from_slice(&v.to_le_bytes());
         }
-        let hdr = header_from_plan(&plan, keys.len());
-        let bytes = serialize_container(FuseKind::BinaryFuse16, &plan, keys.len(), &payload);
+        let hdr = header_from_plan(&plan, unique.len());
+        let bytes = serialize_container(FuseKind::BinaryFuse16, &plan, unique.len(), &payload);
         Ok(Self { hdr, bytes })
     }
 

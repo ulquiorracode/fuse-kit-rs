@@ -182,6 +182,27 @@ fn test_corrupted_truncated_and_adversarial_headers_rejected() {
         BinaryFuse16::from_bytes(&oom_header),
         Err(FuseError::CorruptedGeometry)
     ));
+
+    // 7. 1-bit flip in header `seed` (offset 24) and `key_count` (offset 32) detected by checksum
+    let mut bad_seed = valid.to_vec();
+    bad_seed[24] ^= 0x01;
+    assert!(matches!(
+        BinaryFuse16::from_bytes(&bad_seed),
+        Err(FuseError::ChecksumMismatch { .. })
+    ));
+
+    let mut bad_count = valid.to_vec();
+    bad_count[32] ^= 0x01;
+    assert!(matches!(
+        BinaryFuse16::from_bytes(&bad_count),
+        Err(FuseError::ChecksumMismatch { .. })
+    ));
+
+    // 8. Duplicate keys in BinaryFuse8/16 deduplicated safely (no 128-seed DoS)
+    let dedup_bf = BinaryFuse16Buf::build(&[42, 42, 99, 42]).expect("dedup build");
+    assert_eq!(dedup_bf.view().key_count(), 2);
+    assert!(dedup_bf.view().contains(42));
+    assert!(dedup_bf.view().contains(99));
 }
 
 proptest! {

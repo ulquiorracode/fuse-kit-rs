@@ -47,11 +47,15 @@ pub const fn fingerprint16(hash: u64) -> u16 {
     (hash ^ (hash >> 32)) as u16
 }
 
-/// Computes a fast 64-bit FNV-1a checksum over a byte slice.
+/// Computes a fast 64-bit FNV-1a checksum over header metadata `[0..40]` and `payload`.
 #[inline]
-pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+pub fn fnv1a_64_pair(header_prefix: &[u8], payload: &[u8]) -> u64 {
     let mut h: u64 = 0xCBF2_9CE4_8422_2325;
-    for &b in bytes {
+    for &b in header_prefix {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01B3);
+    }
+    for &b in payload {
         h ^= b as u64;
         h = h.wrapping_mul(0x0100_0000_01B3);
     }

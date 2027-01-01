@@ -4,7 +4,7 @@
 //! operation even if a caller supplies an unaligned `&[u8]` slice.
 
 use crate::error::FuseError;
-use crate::hash::{fingerprint8, fingerprint16, fnv1a_64, fuse3_hashes, mix64};
+use crate::hash::{fingerprint8, fingerprint16, fnv1a_64_pair, fuse3_hashes, mix64};
 
 /// Container magic bytes: `b"FUSE"`.
 pub const FUSE_MAGIC: [u8; 4] = *b"FUSE";
@@ -116,8 +116,12 @@ pub(crate) fn parse_and_validate(
         });
     }
 
+    if bytes[9..12] != [0, 0, 0] || bytes[48..64] != [0u8; 16] {
+        return Err(FuseError::CorruptedGeometry);
+    }
+
     let payload = &bytes[FUSE_HEADER_SIZE..total_needed];
-    let actual_checksum = fnv1a_64(payload);
+    let actual_checksum = fnv1a_64_pair(&bytes[0..40], payload);
     if actual_checksum != expected_checksum {
         return Err(FuseError::ChecksumMismatch {
             expected: expected_checksum,
