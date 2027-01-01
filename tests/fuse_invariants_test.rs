@@ -1,6 +1,7 @@
 use fuse_kit::{
-    BinaryFuse8, BinaryFuse8Buf, BinaryFuse16, BinaryFuse16Buf, FuseError, StaticFuseU8,
-    StaticFuseU8Buf, StaticFuseU16, StaticFuseU16Buf,
+    BinaryFuse4_16, BinaryFuse4_16Buf, BinaryFuse8, BinaryFuse8Buf, BinaryFuse16, BinaryFuse16Buf,
+    FuseError, StaticFuseU8, StaticFuseU8Buf, StaticFuseU16, StaticFuseU16Buf, StaticFuseU32,
+    StaticFuseU32Buf,
 };
 use proptest::prelude::*;
 use std::collections::HashSet;
@@ -203,6 +204,38 @@ fn test_corrupted_truncated_and_adversarial_headers_rejected() {
     assert_eq!(dedup_bf.view().key_count(), 2);
     assert!(dedup_bf.view().contains(42));
     assert!(dedup_bf.view().contains(99));
+}
+
+#[test]
+fn test_v020_static_fuse_u32_batch_and_4wise() {
+    let keys = deterministic_keys(16_384, 0xABCD_1234);
+    let pairs32: Vec<(u64, u32)> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| (k, (i as u32).wrapping_mul(2654435761)))
+        .collect();
+    let sf32 = StaticFuseU32Buf::build(&pairs32).expect("build StaticFuseU32");
+    let v32 = StaticFuseU32::from_bytes(sf32.as_bytes()).expect("mount StaticFuseU32");
+    assert_eq!(v32.key_count(), 16_384);
+    for chunk in pairs32.chunks_exact(4) {
+        let got = v32.query_batch4([chunk[0].0, chunk[1].0, chunk[2].0, chunk[3].0]);
+        assert_eq!(got, [chunk[0].1, chunk[1].1, chunk[2].1, chunk[3].1]);
+    }
+
+    let bf4 = BinaryFuse4_16Buf::build(&keys).expect("build BinaryFuse4_16");
+    let v4 = BinaryFuse4_16::from_bytes(bf4.as_bytes()).expect("mount BinaryFuse4_16");
+    assert_eq!(v4.key_count(), 16_384);
+    for &k in &keys {
+        assert!(v4.contains(k), "BinaryFuse4_16 false negative");
+    }
+
+    let bf3 = BinaryFuse16Buf::build(&keys).expect("build BinaryFuse16");
+    assert!(
+        bf4.as_bytes().len() <= bf3.as_bytes().len(),
+        "4-wise ({}) should be <= 3-wise ({})",
+        bf4.as_bytes().len(),
+        bf3.as_bytes().len()
+    );
 }
 
 proptest! {

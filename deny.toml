@@ -22,4 +22,5 @@ unknown-registry = "deny"
 unknown-git = "warn"
 allow-git = [
     "https://github.com/ulquiorracode/align-kit-rs.git",
+    "https://github.com/ulquiorracode/silicon-kit-rs.git",
 ]

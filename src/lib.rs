@@ -24,8 +24,13 @@ pub mod hash;
 #[cfg(feature = "alloc")]
 pub mod builder;
 
-pub use container::{BinaryFuse8, BinaryFuse16, FuseKind, StaticFuseU8, StaticFuseU16};
+pub use container::{
+    BinaryFuse4_16, BinaryFuse8, BinaryFuse16, FuseKind, StaticFuseU8, StaticFuseU16, StaticFuseU32,
+};
 pub use error::FuseError;
 
 #[cfg(feature = "alloc")]
-pub use builder::{BinaryFuse8Buf, BinaryFuse16Buf, StaticFuseU8Buf, StaticFuseU16Buf};
+pub use builder::{
+    BinaryFuse4_16Buf, BinaryFuse8Buf, BinaryFuse16Buf, StaticFuseU8Buf, StaticFuseU16Buf,
+    StaticFuseU32Buf,
+};
