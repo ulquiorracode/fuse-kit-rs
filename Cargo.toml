@@ -23,7 +23,7 @@ align-kit = { git = "https://github.com/ulquiorracode/align-kit-rs.git", branch 
 zerocopy = { version = "0.8", default-features = false, features = ["derive"], optional = true }
 
 [dev-dependencies]
-criterion = "0.5"
+criterion = "0.8"
 proptest = "1.10"
 
 [[bench]]
