@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hint::black_box;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use fuse_kit::{BinaryFuse16Buf, StaticFuseU16Buf};
+use fuse_kit::{BinaryFuse4_16Buf, BinaryFuse16Buf, StaticFuseU16, StaticFuseU16Buf};
 
 fn generate_realistic_asset_keys(count: usize, seed: u64) -> Vec<u64> {
     let mut keys = Vec::with_capacity(count);
@@ -161,9 +161,109 @@ fn bench_membership_95pct_negative(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_v020_optimizations(c: &mut Criterion) {
+    // 1. Mount checksum A/B: 250k keys (~580 KiB) v2 hardware CRC32C vs v1 FNV-1a
+    let keys_250k = generate_realistic_asset_keys(250_000, 0x2500_0000);
+    let pairs_250k: Vec<(u64, u16)> = keys_250k
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| (k, (i & 0xFFFF) as u16))
+        .collect();
+    let v2_buf = StaticFuseU16Buf::build(&pairs_250k).expect("build v2");
+    let v2_bytes = v2_buf.as_bytes();
+
+    // Synthesize equivalent v1 container (version=1, FNV-1a checksum) for fair A/B comparison
+    let mut v1_bytes = v2_bytes.to_vec();
+    v1_bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+    let v1_csum = fuse_kit::hash::fnv1a_64_pair(&v1_bytes[0..40], &v1_bytes[64..]);
+    v1_bytes[40..48].copy_from_slice(&v1_csum.to_le_bytes());
+    assert!(StaticFuseU16::from_bytes(&v1_bytes).is_ok());
+    assert!(StaticFuseU16::from_bytes(v2_bytes).is_ok());
+
+    let mut mgroup = c.benchmark_group("v020_mount_checksum_250k");
+    mgroup.throughput(Throughput::Bytes(v2_bytes.len() as u64));
+    mgroup.bench_function("v1_fnv1a_mount", |b| {
+        b.iter(|| {
+            black_box(
+                StaticFuseU16::from_bytes(black_box(&v1_bytes))
+                    .unwrap()
+                    .key_count(),
+            )
+        })
+    });
+    mgroup.bench_function("v2_hw_crc32c_mount", |b| {
+        b.iter(|| {
+            black_box(
+                StaticFuseU16::from_bytes(black_box(v2_bytes))
+                    .unwrap()
+                    .key_count(),
+            )
+        })
+    });
+    mgroup.finish();
+
+    // 2. DRAM-bound 1M-key (~2.3 MB) batch8 prefetch MLP vs scalar
+    let keys_1m = generate_realistic_asset_keys(1_000_000, 0x1000_0001);
+    let pairs_1m: Vec<(u64, u16)> = keys_1m
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| (k, (i & 0xFFFF) as u16))
+        .collect();
+    let sf_1m = StaticFuseU16Buf::build(&pairs_1m).expect("build 1M");
+    let v_1m = sf_1m.view();
+
+    const Q: usize = 16_384;
+    let mut queries = Vec::with_capacity(Q);
+    let mut idx = 0x7777_1111usize;
+    for _ in 0..Q {
+        idx = idx.wrapping_mul(6364136223846793005).wrapping_add(1);
+        queries.push(keys_1m[idx % 1_000_000]);
+    }
+
+    let mut bgroup = c.benchmark_group("v020_1m_dram_batch8_vs_scalar");
+    bgroup.throughput(Throughput::Elements(Q as u64));
+    bgroup.bench_function("scalar_query", |b| {
+        b.iter(|| {
+            let mut acc = 0u64;
+            for &q in black_box(&queries) {
+                acc = acc.wrapping_add(v_1m.query(q) as u64);
+            }
+            black_box(acc)
+        })
+    });
+    bgroup.bench_function("batch8_prefetch_mlp", |b| {
+        b.iter(|| {
+            let mut acc = 0u64;
+            for chunk in black_box(&queries).chunks_exact(8) {
+                let res = v_1m.query_batch8([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]);
+                for v in res {
+                    acc = acc.wrapping_add(v as u64);
+                }
+            }
+            black_box(acc)
+        })
+    });
+    bgroup.finish();
+
+    // 3. 4-wise vs 3-wise Binary Fuse on 100k keys
+    let keys_100k = &keys_250k[..100_000];
+    let bf3 = BinaryFuse16Buf::build(keys_100k).expect("build 3-wise");
+    let bf4 = BinaryFuse4_16Buf::build(keys_100k).expect("build 4-wise");
+    eprintln!(
+        "\n[fuse-kit v0.2.0 100k footprint] 3-wise BinaryFuse16 = {} B ({:.2} B/key) vs 4-wise BinaryFuse4_16 = {} B ({:.2} B/key)",
+        bf3.as_bytes().len(),
+        bf3.as_bytes().len() as f64 / 100_000.0,
+        bf4.as_bytes().len(),
+        bf4.as_bytes().len() as f64 / 100_000.0
+    );
+}
+
 criterion_group!(
     benches,
     bench_static_retrieval_100k,
-    bench_membership_95pct_negative
+    bench_membership_95pct_negative,
+    bench_v020_optimizations
 );
 criterion_main!(benches);
